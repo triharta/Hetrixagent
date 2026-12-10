@@ -2,7 +2,7 @@
 # Pasang agent HetrixTools yang mengirim ke NIMS (self-hosted ingest).
 #
 # Pakai (satu perintah, tanpa menyimpan file):
-#   curl -fsSL https://raw.githubusercontent.com/triharta/OPS-GEMDEPE/main/hetrix/install-nims-agent.sh \
+#   curl -fsSL https://raw.githubusercontent.com/triharta/Hetrixagent/main/install-nims-agent.sh \
 #     | sudo bash -s -- <TOKEN> [SID]
 #
 # Atau dari file lokal:
@@ -18,11 +18,11 @@ SID="${2:-$(hostname -s 2>/dev/null || echo server)}"
 BRANCH="${BRANCH:-master}"
 ETC_DIR="${ETC_DIR:-/etc/hetrixtools}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+# Sumber file: repo agent yang sudah diedit (default), fallback ke repo resmi.
+SELF_REPO="${SELF_REPO:-https://raw.githubusercontent.com/triharta/Hetrixagent/main}"
 RAW="https://raw.githubusercontent.com/hetrixtools/agent/${BRANCH}"
-# Kalau agent yang sudah diedit di-host sendiri, isi AGENT_URL/CFG_URL.
-# Contoh: AGENT_URL=https://raw.githubusercontent.com/triharta/OPS-GEMDEPE/main/hetrix/hetrixtools_agent.sh
-AGENT_URL="${AGENT_URL:-$RAW/hetrixtools_agent.sh}"
-CFG_URL="${CFG_URL:-$RAW/hetrixtools.cfg}"
+AGENT_URL="${AGENT_URL:-$SELF_REPO/hetrixtools_agent.sh}"
+CFG_URL="${CFG_URL:-$SELF_REPO/hetrixtools.cfg}"
 # Ganti kalau NIMS pindah domain.
 BASE_URL="${BASE_URL:-https://ops.projektobi.my.id}"
 
@@ -66,7 +66,15 @@ else
 fi
 
 echo "[3/6] Tulis konfigurasi..."
-sed -i "s|^SID=\"\"|SID=\"$SID\"|" "$ETC_DIR/hetrixtools.cfg"
+if grep -q '^SID=' "$ETC_DIR/hetrixtools.cfg"; then
+	sed -i "s|^SID=.*|SID=\"$SID\"|" "$ETC_DIR/hetrixtools.cfg"
+else
+	printf 'SID="%s"\n' "$SID" >>"$ETC_DIR/hetrixtools.cfg"
+fi
+# Endpoint di cfg tidak dibaca agent resmi, tapi diisi supaya jelas saat dibaca manual.
+if grep -q '^Endpoint=' "$ETC_DIR/hetrixtools.cfg"; then
+	sed -i "s|^Endpoint=.*|Endpoint=\"$ENDPOINT\"|" "$ETC_DIR/hetrixtools.cfg"
+fi
 # Sertifikat hanya diverifikasi untuk HTTPS.
 case "$ENDPOINT" in
 	https://*) sed -i 's/^SecuredConnection=.*/SecuredConnection=1/' "$ETC_DIR/hetrixtools.cfg" ;;
@@ -131,5 +139,7 @@ fi
 echo "[6/6] Selesai."
 echo "  SID      : $SID"
 echo "  Endpoint : $ENDPOINT"
-echo "  Cek      : systemctl list-timers hetrixtools_agent.timer --no-pager"
+echo
+systemctl list-timers hetrixtools_agent.timer --no-pager || true
+echo
 echo "  Log      : journalctl -u hetrixtools_agent.service -n 20 --no-pager"

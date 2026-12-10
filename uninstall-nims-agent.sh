@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Copot agent HetrixTools (NIMS self-hosted ingest) dari server ini.
 #
-# Pakai:
-#   sudo bash uninstall-nims-agent.sh
-#   sudo bash uninstall-nims-agent.sh --keep-config   # simpan /etc/hetrixtools
+# Pakai (satu perintah):
+#   curl -fsSL https://raw.githubusercontent.com/triharta/Hetrixagent/main/uninstall-nims-agent.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/triharta/Hetrixagent/main/uninstall-nims-agent.sh | sudo bash -s -- --keep-config
 set -euo pipefail
 
 ETC_DIR="${ETC_DIR:-/etc/hetrixtools}"
