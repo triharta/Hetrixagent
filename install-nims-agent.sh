@@ -24,7 +24,7 @@ RAW="https://raw.githubusercontent.com/hetrixtools/agent/${BRANCH}"
 AGENT_URL="${AGENT_URL:-$SELF_REPO/hetrixtools_agent.sh}"
 CFG_URL="${CFG_URL:-$SELF_REPO/hetrixtools.cfg}"
 # Ganti kalau NIMS pindah domain.
-BASE_URL="${BASE_URL:-https://ops.projektobi.my.id}"
+BASE_URL="${BASE_URL:-https://ops.gmdp.net.id}"
 
 if [ -z "$ARG1" ]; then
 	echo "ERROR: token ingest wajib diisi." >&2
