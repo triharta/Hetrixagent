@@ -44,7 +44,7 @@ CollectEveryXSeconds=3
 DEBUG=0
 OutgoingPings=""
 OutgoingPingsCount=20
-Endpoint="https://ops.projektobi.my.id/api/hetrix/ingest/6434a3aa83b0ca9850d2fb34642b16c2c83515aa288c5976"
+Endpoint="https://ops.gmdp.net.id/api/hetrix/ingest/6434a3aa83b0ca9850d2fb34642b16c2c83515aa288c5976"
 
 strip_config_comment() {
 	local input=$1
@@ -2295,7 +2295,7 @@ fi
 # Endpoint fallback
 if [ -z "$Endpoint" ]
 then
-	Endpoint="https://ops.projektobi.my.id/api/hetrix/ingest/6434a3aa83b0ca9850d2fb34642b16c2c83515aa288c5976"
+	Endpoint="https://ops.gmdp.net.id/api/hetrix/ingest/6434a3aa83b0ca9850d2fb34642b16c2c83515aa288c5976"
 fi
 
 # Current time/date
