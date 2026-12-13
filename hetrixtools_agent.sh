@@ -48,7 +48,9 @@ CollectEveryXSeconds=3
 DEBUG=0
 OutgoingPings=""
 OutgoingPingsCount=20
-Endpoint="https://ops.gmdp.net.id/api/hetrix/ingest/6434a3aa83b0ca9850d2fb34642b16c2c83515aa288c5976"
+# No default endpoint: the ingest URL carries the token, so it must come from
+# hetrixtools.cfg (written by the installer) and never be committed here.
+Endpoint=""
 
 strip_config_comment() {
 	local input=$1
@@ -2473,10 +2475,14 @@ else
 	SecuredConnection="--no-check-certificate"
 fi
 
-# Endpoint fallback
+# Endpoint wajib diisi dari cfg. Tanpa ini agent tidak boleh menebak tujuan:
+# URL ingest memuat token, jadi default yang di-hardcode akan membocorkannya
+# ke repo publik.
 if [ -z "$Endpoint" ]
 then
-	Endpoint="https://ops.gmdp.net.id/api/hetrix/ingest/6434a3aa83b0ca9850d2fb34642b16c2c83515aa288c5976"
+	echo "ERROR: Endpoint belum diisi di $ScriptPath/hetrixtools.cfg" >&2
+	echo "       Jalankan installer NIMS atau isi Endpoint=\"https://<host>/api/hetrix/ingest/<TOKEN>\"." >&2
+	exit 1
 fi
 
 # Current time/date
