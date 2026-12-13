@@ -35,6 +35,10 @@ IgnoredDisks="tmpfs|aufs|squashfs|container_tmp"
 CheckServices=""
 CheckSoftRAID=0
 CheckDriveHealth=0
+CheckIPMI=0
+IPMIExtraArgs=""
+IPMISELMax=50
+IPMITimeout=10
 CheckReboot=1
 RunningProcesses=0
 ConnectionPorts=""
@@ -193,7 +197,7 @@ load_config() {
 					value=${value:1:$((value_length - 2))}
 				fi
 				case "$key" in
-					SID|NetworkInterfaces|IgnoredNICs|IgnoreBridgeInterfaces|IgnoredDisks|CheckServices|CheckSoftRAID|CheckDriveHealth|CheckReboot|RunningProcesses|ConnectionPorts|CustomVars|SecuredConnection|CollectEveryXSeconds|DEBUG|OutgoingPings|OutgoingPingsCount|Endpoint)
+					SID|NetworkInterfaces|IgnoredNICs|IgnoreBridgeInterfaces|IgnoredDisks|CheckServices|CheckSoftRAID|CheckDriveHealth|CheckIPMI|IPMIExtraArgs|IPMISELMax|IPMITimeout|CheckReboot|RunningProcesses|ConnectionPorts|CustomVars|SecuredConnection|CollectEveryXSeconds|DEBUG|OutgoingPings|OutgoingPingsCount|Endpoint)
 						printf -v "$key" '%s' "$value"
 						;;
 				esac
@@ -213,6 +217,17 @@ IgnoreBridgeInterfaces=$(normalize_binary_setting "$IgnoreBridgeInterfaces" 0)
 CheckReboot=$(normalize_binary_setting "$CheckReboot" 1)
 CheckSoftRAID=$(normalize_binary_setting "$CheckSoftRAID" 0)
 CheckDriveHealth=$(normalize_binary_setting "$CheckDriveHealth" 0)
+CheckIPMI=$(normalize_binary_setting "$CheckIPMI" 0)
+IPMISELMax=$(printf '%s' "$IPMISELMax" | tr -d '[:space:]')
+if ! [[ "$IPMISELMax" =~ ^[0-9]{1,3}$ ]] || [ "$IPMISELMax" -lt 1 ] || [ "$IPMISELMax" -gt 500 ]
+then
+	IPMISELMax=50
+fi
+IPMITimeout=$(printf '%s' "$IPMITimeout" | tr -d '[:space:]')
+if ! [[ "$IPMITimeout" =~ ^[0-9]{1,2}$ ]] || [ "$IPMITimeout" -lt 3 ] || [ "$IPMITimeout" -gt 60 ]
+then
+	IPMITimeout=10
+fi
 RunningProcesses=$(normalize_binary_setting "$RunningProcesses" 0)
 DEBUG=$(normalize_binary_setting "$DEBUG" 0)
 CollectEveryXSeconds=$(printf '%s' "$CollectEveryXSeconds" | tr -d '[:space:]')
@@ -223,6 +238,11 @@ fi
 SecuredConnection=$(normalize_binary_setting "$SecuredConnection" 1)
 CheckServices=$(normalize_service_names "$CheckServices")
 ConnectionPorts=$(normalize_connection_ports "$ConnectionPorts")
+IPMIArgsArray=()
+if [ -n "$IPMIExtraArgs" ]
+then
+	read -r -a IPMIArgsArray <<< "$IPMIExtraArgs"
+fi
 
 function filterignoreddisks() {
 	if [ -n "$DisksIgnoreFilter" ]
@@ -1404,6 +1424,167 @@ then
 	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Temperature ipmitool: ${TempArray[*]}" >> "$ScriptPath"/debug.log; fi
 fi
 
+# IPMI inventory (BMC, chassis, sensors, SEL, FRU) - optional, gated by CheckIPMI
+IPMI=""
+if [ "$CheckIPMI" -eq 1 ] && command -v "ipmitool" > /dev/null 2>&1
+then
+	IPMILines=""
+	ipmirun() {
+		timeout -s 9 "$IPMITimeout" ipmitool "${IPMIArgsArray[@]}" "$@" 2>/dev/null
+	}
+	ipmiclean() {
+		printf '%s' "$1" | tr -d '\r\n|' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+	}
+	ipmivalue() {
+		printf '%s\n' "$1" | awk -v key="$2" 'index($0, key) == 1 { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }'
+	}
+
+	# BMC info
+	IPMIBMCInfo=$(ipmirun mc info)
+	IPMIManufacturer=$(ipmiclean "$(ipmivalue "$IPMIBMCInfo" "Manufacturer Name")")
+	IPMIProduct=$(ipmiclean "$(ipmivalue "$IPMIBMCInfo" "Product Name")")
+	IPMIFirmware=$(ipmiclean "$(ipmivalue "$IPMIBMCInfo" "Firmware Revision")")
+	IPMIVersion=$(ipmiclean "$(ipmivalue "$IPMIBMCInfo" "IPMI Version")")
+	if [ -n "$IPMIManufacturer$IPMIProduct$IPMIFirmware$IPMIVersion" ]
+	then
+		IPMILines="${IPMILines}B|$IPMIManufacturer|$IPMIProduct|$IPMIFirmware|$IPMIVersion"$'\n'
+	fi
+
+	# Chassis status
+	IPMIChassisInfo=$(ipmirun chassis status)
+	IPMIPower=$(ipmiclean "$(ipmivalue "$IPMIChassisInfo" "System Power")")
+	IPMILastEvent=$(ipmiclean "$(ipmivalue "$IPMIChassisInfo" "Last Power Event")")
+	IPMIDriveFault=$(ipmiclean "$(ipmivalue "$IPMIChassisInfo" "Drive Fault")")
+	IPMIFanFault=$(ipmiclean "$(ipmivalue "$IPMIChassisInfo" "Cooling/Fan Fault")")
+	if [ -z "$IPMIFanFault" ]
+	then
+		IPMIFanFault=$(ipmiclean "$(ipmivalue "$IPMIChassisInfo" "Fan Fault")")
+	fi
+	IPMIPowerOverload=$(ipmiclean "$(ipmivalue "$IPMIChassisInfo" "Power Overload")")
+	IPMIIntrusion=$(ipmiclean "$(ipmivalue "$IPMIChassisInfo" "Front Panel Intrusion")")
+	if [ -z "$IPMIIntrusion" ]
+	then
+		IPMIIntrusion=$(ipmiclean "$(ipmivalue "$IPMIChassisInfo" "Chassis Intrusion")")
+	fi
+	if [ -n "$IPMIPower$IPMILastEvent$IPMIDriveFault$IPMIFanFault$IPMIPowerOverload$IPMIIntrusion" ]
+	then
+		IPMILines="${IPMILines}C|$IPMIPower|$IPMILastEvent|$IPMIDriveFault|$IPMIFanFault|$IPMIPowerOverload|$IPMIIntrusion"$'\n'
+	fi
+
+	# Power supply sensors, shown as their own block on the dashboard
+	IPMIPSU=$(ipmirun sdr type "Power Supply")
+	IPMIPSUCount=0
+	if [ -n "$IPMIPSU" ]
+	then
+		while IFS='|' read -r SensorName SensorId SensorStatus SensorEntity SensorReading
+		do
+			SensorName=$(ipmiclean "$SensorName")
+			[ -n "$SensorName" ] || continue
+			if [ "$IPMIPSUCount" -ge 20 ]
+			then
+				break
+			fi
+			SensorId=$(ipmiclean "$SensorId")
+			SensorStatus=$(ipmiclean "$SensorStatus")
+			SensorEntity=$(ipmiclean "$SensorEntity")
+			SensorReading=$(ipmiclean "$SensorReading")
+			IPMILines="${IPMILines}P|$SensorName|$SensorId|$SensorStatus|$SensorEntity|$SensorReading"$'\n'
+			IPMIPSUCount=$((IPMIPSUCount + 1))
+		done <<< "$IPMIPSU"
+	fi
+
+	# All sensors, including power supply and discrete status sensors
+	IPMISensors=$(ipmirun sdr elist)
+	IPMISensorCount=0
+	if [ -n "$IPMISensors" ]
+	then
+		while IFS='|' read -r SensorName SensorId SensorStatus SensorEntity SensorReading
+		do
+			SensorName=$(ipmiclean "$SensorName")
+			[ -n "$SensorName" ] || continue
+			if [ "$IPMISensorCount" -ge 300 ]
+			then
+				break
+			fi
+			SensorId=$(ipmiclean "$SensorId")
+			SensorStatus=$(ipmiclean "$SensorStatus")
+			SensorEntity=$(ipmiclean "$SensorEntity")
+			SensorReading=$(ipmiclean "$SensorReading")
+			IPMILines="${IPMILines}S|$SensorName|$SensorId|$SensorStatus|$SensorEntity|$SensorReading"$'\n'
+			IPMISensorCount=$((IPMISensorCount + 1))
+		done <<< "$IPMISensors"
+	fi
+
+	# SEL event log, newest IPMISELMax entries
+	IPMISEL=$(ipmirun sel elist)
+	if [ -z "$IPMISEL" ]
+	then
+		IPMISEL=$(ipmirun sel list)
+	fi
+	if [ -n "$IPMISEL" ]
+	then
+		IPMISEL=$(printf '%s\n' "$IPMISEL" | grep -v '^[[:space:]]*$' | tail -n "$IPMISELMax")
+		while IFS='|' read -r -a SELFields
+		do
+			[ "${#SELFields[@]}" -ge 5 ] || continue
+			SELId=$(ipmiclean "${SELFields[0]}")
+			SELDate=$(ipmiclean "${SELFields[1]}")
+			SELTime=$(ipmiclean "${SELFields[2]}")
+			if [ "${#SELFields[@]}" -ge 6 ]
+			then
+				SELSensor=$(ipmiclean "${SELFields[3]}")
+				SELEvent=$(ipmiclean "${SELFields[4]}")
+				SELAssertion=$(ipmiclean "${SELFields[5]}")
+			else
+				SELSensor=""
+				SELEvent=$(ipmiclean "${SELFields[3]}")
+				SELAssertion=$(ipmiclean "${SELFields[4]}")
+			fi
+			IPMILines="${IPMILines}L|$SELId|$SELDate|$SELTime|$SELSensor|$SELEvent|$SELAssertion"$'\n'
+		done <<< "$IPMISEL"
+	fi
+
+	# FRU product and board identity, grouped per FRU device
+	IPMIFRU=$(ipmirun fru print)
+	IPMIFRUCount=0
+	IPMIFRUIDevice=""
+	if [ -n "$IPMIFRU" ]
+	then
+		while IFS= read -r FRULine
+		do
+			case "$FRULine" in
+				"FRU Device Description"*:*)
+					IPMIFRUIDevice=$(ipmiclean "${FRULine#*:}")
+					continue
+					;;
+				*:*)
+					FRULabel=$(ipmiclean "${FRULine%%:*}")
+					FRUValue=$(ipmiclean "${FRULine#*:}")
+					;;
+				*)
+					continue
+					;;
+			esac
+			[ -n "$FRUValue" ] || continue
+			case "$FRULabel" in
+				"Board Mfg"|"Board Product"|"Board Serial"|"Product Manufacturer"|"Product Name"|"Product Part Number"|"Product Serial")
+					if [ "$IPMIFRUCount" -lt 40 ]
+					then
+						IPMILines="${IPMILines}F|$IPMIFRUIDevice|$FRULabel|$FRUValue"$'\n'
+						IPMIFRUCount=$((IPMIFRUCount + 1))
+					fi
+					;;
+			esac
+		done <<< "$IPMIFRU"
+	fi
+
+	if [ -n "$IPMILines" ]
+	then
+		IPMI=$(printf '%s' "$IPMILines" | base64 | tr -d '\n\r\t ')
+	fi
+	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) IPMI: ${IPMILines:-unavailable}" >> "$ScriptPath"/debug.log; fi
+fi
+
 # Get user running the agent
 User=$(whoami)
 
@@ -2302,7 +2483,7 @@ fi
 Time=$(date +%Y-%m-%d\ %T\ %Z | base64 | tr -d '\n\r\t ')
 
 # Prepare data
-json='{"version":"'"$Version"'","SID":"'"$SID"'","agent":"0","user":"'"$User"'","os":"'"$OS"'","kernel":"'"$Kernel"'","hostname":"'"$Hostname"'","time":"'"$Time"'","reqreboot":"'"$RequiresReboot"'","uptime":"'"$Uptime"'","cpumodel":"'"$CPUModel"'","cpusockets":"'"$CPUSockets"'","cpucores":"'"$CPUCores"'","cputhreads":"'"$CPUThreads"'","cpuspeed":"'"$CPUSpeed"'","cpu":"'"$CPU"'","wa":"'"$CPUwa"'","st":"'"$CPUst"'","us":"'"$CPUus"'","sy":"'"$CPUsy"'","load1":"'"$loadavg1"'","load5":"'"$loadavg5"'","load15":"'"$loadavg15"'","ramsize":"'"$RAMSize"'","ram":"'"$RAM"'","ramswapsize":"'"$RAMSwapSize"'","ramswap":"'"$RAMSwap"'","rambuff":"'"$RAMBuff"'","ramcache":"'"$RAMCache"'","disks":"'"$DISKs"'","inodes":"'"$INODEs"'","iops":"'"$IOPS"'","raid":"'"$RAID"'","zp":"'"$ZP"'","dh":"'"$DH"'","nics":"'"$NICS"'","ipv4":"'"$IPv4"'","ipv6":"'"$IPv6"'","conn":"'"$CONN"'","temp":"'"$TEMP"'","serv":"'"$SRVCS"'","cust":"'"$CV"'","oping":"'"$OPING"'","rps1":"'"$RPS1"'","rps2":"'"$RPS2"'"}'
+json='{"version":"'"$Version"'","SID":"'"$SID"'","agent":"0","user":"'"$User"'","os":"'"$OS"'","kernel":"'"$Kernel"'","hostname":"'"$Hostname"'","time":"'"$Time"'","reqreboot":"'"$RequiresReboot"'","uptime":"'"$Uptime"'","cpumodel":"'"$CPUModel"'","cpusockets":"'"$CPUSockets"'","cpucores":"'"$CPUCores"'","cputhreads":"'"$CPUThreads"'","cpuspeed":"'"$CPUSpeed"'","cpu":"'"$CPU"'","wa":"'"$CPUwa"'","st":"'"$CPUst"'","us":"'"$CPUus"'","sy":"'"$CPUsy"'","load1":"'"$loadavg1"'","load5":"'"$loadavg5"'","load15":"'"$loadavg15"'","ramsize":"'"$RAMSize"'","ram":"'"$RAM"'","ramswapsize":"'"$RAMSwapSize"'","ramswap":"'"$RAMSwap"'","rambuff":"'"$RAMBuff"'","ramcache":"'"$RAMCache"'","disks":"'"$DISKs"'","inodes":"'"$INODEs"'","iops":"'"$IOPS"'","raid":"'"$RAID"'","zp":"'"$ZP"'","dh":"'"$DH"'","nics":"'"$NICS"'","ipv4":"'"$IPv4"'","ipv6":"'"$IPv6"'","conn":"'"$CONN"'","temp":"'"$TEMP"'","ipmi":"'"$IPMI"'","serv":"'"$SRVCS"'","cust":"'"$CV"'","oping":"'"$OPING"'","rps1":"'"$RPS1"'","rps2":"'"$RPS2"'"}'
 
 # Compress payload
 jsoncomp=$(echo -ne "$json" | gzip -cf | base64 -w 0 | sed 's/ //g' | sed 's/\//%2F/g' | sed 's/+/%2B/g')

@@ -31,9 +31,13 @@ echo "[1/4] Hentikan systemd timer..."
 if command -v systemctl >/dev/null 2>&1; then
 	systemctl disable --now hetrixtools_agent.timer >/dev/null 2>&1 || true
 	systemctl stop hetrixtools_agent.service >/dev/null 2>&1 || true
+	systemctl disable --now hetrixtools_update.timer >/dev/null 2>&1 || true
+	systemctl stop hetrixtools_update.service >/dev/null 2>&1 || true
 	rm -f "$SYSTEMD_DIR/hetrixtools_agent.timer" "$SYSTEMD_DIR/hetrixtools_agent.service"
+	rm -f "$SYSTEMD_DIR/hetrixtools_update.timer" "$SYSTEMD_DIR/hetrixtools_update.service"
 	systemctl daemon-reload >/dev/null 2>&1 || true
 	systemctl reset-failed hetrixtools_agent.service >/dev/null 2>&1 || true
+	systemctl reset-failed hetrixtools_update.service >/dev/null 2>&1 || true
 	echo "      unit dihapus."
 else
 	echo "      systemctl tidak ada, dilewati."

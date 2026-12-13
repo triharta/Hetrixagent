@@ -3,18 +3,29 @@
 #
 # Pakai (satu perintah, tanpa menyimpan file):
 #   curl -fsSL https://raw.githubusercontent.com/triharta/Hetrixagent/main/install-nims-agent.sh \
-#     | sudo bash -s -- <TOKEN> [SID]
+#     | sudo bash -s -- <TOKEN> [SID] [SERVICES]
 #
 # Atau dari file lokal:
-#   sudo bash install-nims-agent.sh <TOKEN> [SID]
+#   sudo bash install-nims-agent.sh <TOKEN> [SID] [SERVICES]
 #
-# TOKEN = HETRIX_INGEST_TOKEN di server/.env. Bisa juga lewat env:
-#   sudo HETRIX_INGEST_TOKEN=xxx bash install-nims-agent.sh
+# TOKEN    = HETRIX_INGEST_TOKEN di server/.env. Bisa juga lewat env:
+#            sudo HETRIX_INGEST_TOKEN=xxx bash install-nims-agent.sh
+# SID      = nama server di dashboard (default: hostname)
+# SERVICES = daftar service untuk CheckServices, dipisah koma (maks 10),
+#            mis. "ssh,cron,systemd-journald,pm2-root". Kalau dikosongkan,
+#            nilai CheckServices yang sudah ada di cfg akan dipertahankan.
+#            Hanya dipakai profil vm; profil proxmox selalu mengosongkannya.
+# PROFILE  = proxmox | vm (default: vm). Biasanya tidak perlu diisi manual:
+#            install-nims-proxmox.sh dan install-nims-vm.sh sudah menyetelnya.
+#              proxmox = host Proxmox, IPMI/BMC aktif, drive health + RAID aktif
+#              vm      = virtual machine, tanpa IPMI, fokus service + resource
 set -euo pipefail
 
 # Argumen pertama boleh token saja, atau URL ingest lengkap (kompatibel lama).
 ARG1="${1:-${HETRIX_INGEST_TOKEN:-}}"
 SID="${2:-$(hostname -s 2>/dev/null || echo server)}"
+SERVICES="${3:-${SERVICES:-}}"
+PROFILE="${PROFILE:-vm}"
 BRANCH="${BRANCH:-master}"
 ETC_DIR="${ETC_DIR:-/etc/hetrixtools}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
@@ -23,12 +34,50 @@ SELF_REPO="${SELF_REPO:-https://raw.githubusercontent.com/triharta/Hetrixagent/m
 RAW="https://raw.githubusercontent.com/hetrixtools/agent/${BRANCH}"
 AGENT_URL="${AGENT_URL:-$SELF_REPO/hetrixtools_agent.sh}"
 CFG_URL="${CFG_URL:-$SELF_REPO/hetrixtools.cfg}"
+SELFUPDATE_URL="${SELFUPDATE_URL:-$SELF_REPO/hetrixtools_selfupdate.sh}"
 # Ganti kalau NIMS pindah domain.
 BASE_URL="${BASE_URL:-https://ops.gmdp.net.id}"
 
+case "$PROFILE" in
+	proxmox|vm) ;;
+	*)
+		echo "ERROR: PROFILE harus 'proxmox' atau 'vm' (diberikan: $PROFILE)." >&2
+		exit 1
+		;;
+esac
+
+# Samakan dengan normalisasi di agent: hanya karakter yang diizinkan, buang
+# entri kosong/duplikat, dan batasi maksimal 10 service.
+normalize_service_names() {
+	local raw=$1
+	local out=""
+	local name
+	local count=0
+	local -a names
+	IFS=',' read -r -a names <<<"$raw"
+	for name in "${names[@]}"; do
+		# Trim spasi di ujung saja; spasi di tengah tetap ditolak seperti di agent.
+		name="${name#"${name%%[![:space:]]*}"}"
+		name="${name%"${name##*[![:space:]]}"}"
+		[ -n "$name" ] || continue
+		case "$name" in
+			*[!A-Za-z0-9_.@:+-]*) continue ;;
+		esac
+		case ",$out," in
+			*",$name,"*) continue ;;
+		esac
+		if [ "$count" -ge 10 ]; then
+			break
+		fi
+		out="${out:+$out,}$name"
+		count=$((count + 1))
+	done
+	printf '%s' "$out"
+}
+
 if [ -z "$ARG1" ]; then
 	echo "ERROR: token ingest wajib diisi." >&2
-	echo "Contoh: curl -fsSL <url-installer> | sudo bash -s -- <TOKEN> [SID]" >&2
+	echo "Contoh: curl -fsSL <url-installer> | sudo bash -s -- <TOKEN> [SID] [SERVICES]" >&2
 	exit 1
 fi
 case "$ARG1" in
@@ -43,18 +92,25 @@ for bin in wget gzip base64; do
 	command -v "$bin" >/dev/null 2>&1 || { echo "ERROR: '$bin' tidak ada. Pasang dulu." >&2; exit 1; }
 done
 
-echo "[1/6] Unduh agent..."
+echo "[1/7] Unduh agent..."
 mkdir -p "$ETC_DIR"
+# Simpan CheckServices lama: cfg di bawah ini ditimpa utuh dari repo.
+PREV_SERVICES=""
+if [ -f "$ETC_DIR/hetrixtools.cfg" ]; then
+	PREV_SERVICES=$(sed -n 's/^CheckServices="\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' "$ETC_DIR/hetrixtools.cfg" | head -n 1)
+fi
 wget -qO "$ETC_DIR/hetrixtools_agent.sh" "$AGENT_URL"
 wget -qO "$ETC_DIR/hetrixtools.cfg" "$CFG_URL"
 
-echo "[2/6] Patch endpoint di skrip agent..."
+echo "[2/7] Patch endpoint di skrip agent..."
 # Agent resmi menulis URL tujuan langsung di dua baris wget (tanpa variabel
-# Endpoint), jadi skripnya harus ditambal. Tanpa ini data tetap terkirim ke
-# sm.hetrixtools.net walaupun cfg berisi Endpoint.
+# Endpoint), jadi skripnya harus ditambal. Agent versi repo ini sudah membaca
+# Endpoint dari cfg, jadi tidak perlu ditambal sama sekali.
 AGENT="$ETC_DIR/hetrixtools_agent.sh"
 if grep -qF "$ENDPOINT" "$AGENT"; then
 	echo "      agent sudah menunjuk ke endpoint ini, tidak perlu patch."
+elif grep -q '"\$Endpoint"' "$AGENT"; then
+	echo "      agent membaca Endpoint dari cfg, tidak perlu patch."
 elif grep -q 'sm\.hetrixtools\.net' "$AGENT"; then
 	sed -i "s|https://sm\.hetrixtools\.net/v2/|$ENDPOINT|g" "$AGENT"
 	grep -qF "$ENDPOINT" "$AGENT" || { echo "ERROR: patch endpoint gagal." >&2; exit 1; }
@@ -65,7 +121,7 @@ else
 	exit 1
 fi
 
-echo "[3/6] Tulis konfigurasi..."
+echo "[3/7] Tulis konfigurasi..."
 if grep -q '^SID=' "$ETC_DIR/hetrixtools.cfg"; then
 	sed -i "s|^SID=.*|SID=\"$SID\"|" "$ETC_DIR/hetrixtools.cfg"
 else
@@ -80,10 +136,56 @@ case "$ENDPOINT" in
 	https://*) sed -i 's/^SecuredConnection=.*/SecuredConnection=1/' "$ETC_DIR/hetrixtools.cfg" ;;
 	*) sed -i 's/^SecuredConnection=.*/SecuredConnection=0/' "$ETC_DIR/hetrixtools.cfg" ;;
 esac
+# CheckServices hanya relevan untuk VM. Host Proxmox tidak menjalankan service
+# aplikasi (hanya service bawaan Proxmox), jadi di profil itu selalu dikosongkan
+# supaya tidak ada baris "service down" palsu saat pveproxy restart.
+if [ "$PROFILE" = "proxmox" ]; then
+	WANT_SERVICES=""
+	if grep -q '^CheckServices=' "$ETC_DIR/hetrixtools.cfg"; then
+		sed -i 's|^CheckServices=.*|CheckServices=""|' "$ETC_DIR/hetrixtools.cfg"
+	else
+		printf 'CheckServices=""\n' >>"$ETC_DIR/hetrixtools.cfg"
+	fi
+	echo "      CheckServices: <kosong> (profil Proxmox tidak memantau service)"
+else
+	# CheckServices: argumen ke-3 menang, kalau kosong pakai nilai cfg sebelumnya.
+	WANT_SERVICES=$(normalize_service_names "${SERVICES:-$PREV_SERVICES}")
+	if [ -n "$WANT_SERVICES" ]; then
+		if grep -q '^CheckServices=' "$ETC_DIR/hetrixtools.cfg"; then
+			sed -i "s|^CheckServices=.*|CheckServices=\"$WANT_SERVICES\"|" "$ETC_DIR/hetrixtools.cfg"
+		else
+			printf 'CheckServices="%s"\n' "$WANT_SERVICES" >>"$ETC_DIR/hetrixtools.cfg"
+		fi
+		echo "      CheckServices: $WANT_SERVICES"
+	fi
+fi
+# Profile menentukan fitur berat mana yang dinyalakan. Host Proxmox punya BMC
+# dan disk fisik, VM tidak: di VM ipmitool/smartctl hampir selalu kosong dan
+# hanya membuang waktu tiap menit.
+set_cfg_key() {
+	local key=$1
+	local value=$2
+	if grep -q "^${key}=" "$ETC_DIR/hetrixtools.cfg"; then
+		sed -i "s|^${key}=.*|${key}=${value}|" "$ETC_DIR/hetrixtools.cfg"
+	else
+		printf '%s=%s\n' "$key" "$value" >>"$ETC_DIR/hetrixtools.cfg"
+	fi
+}
+if [ "$PROFILE" = "proxmox" ]; then
+	set_cfg_key CheckIPMI 1
+	set_cfg_key CheckDriveHealth 1
+	set_cfg_key CheckSoftRAID 1
+	set_cfg_key RunningProcesses 0
+else
+	set_cfg_key CheckIPMI 0
+	set_cfg_key CheckDriveHealth 0
+	set_cfg_key CheckSoftRAID 0
+fi
+echo "      Profile : $PROFILE"
 chmod 700 "$ETC_DIR" "$ETC_DIR/hetrixtools_agent.sh"
 chmod 600 "$ETC_DIR/hetrixtools.cfg"
 
-echo "[4/6] Uji kirim sekali..."
+echo "[4/7] Uji kirim sekali..."
 if ! bash "$ETC_DIR/hetrixtools_agent.sh"; then
 	echo "ERROR: agent gagal jalan. Cek: bash -x $ETC_DIR/hetrixtools_agent.sh" >&2
 	exit 1
@@ -101,7 +203,7 @@ case "$RESPONSE" in
 	   exit 1 ;;
 esac
 
-echo "[5/6] Pasang systemd timer (tiap menit)..."
+echo "[5/7] Pasang systemd timer (tiap menit)..."
 if ! command -v systemctl >/dev/null 2>&1; then
 	echo "      systemctl tidak ada; pakai cron manual:" >&2
 	echo "      echo '* * * * * root bash $ETC_DIR/hetrixtools_agent.sh >> $ETC_DIR/hetrixtools_cron.log 2>&1' >/etc/cron.d/hetrixtools" >&2
@@ -136,10 +238,50 @@ if ! systemctl is-active --quiet hetrixtools_agent.timer; then
 	exit 1
 fi
 
-echo "[6/6] Selesai."
+echo "[6/7] Pasang pembaruan otomatis dari GitHub..."
+# Cukup push ke GitHub; tiap server menarik versi baru sendiri lewat timer ini.
+# Config lokal tidak pernah ditimpa, hanya key baru yang ditambahkan.
+if wget -qO "$ETC_DIR/hetrixtools_selfupdate.sh" "$SELFUPDATE_URL"; then
+	chmod 700 "$ETC_DIR/hetrixtools_selfupdate.sh"
+	cat >"$SYSTEMD_DIR/hetrixtools_update.service" <<EOF
+[Unit]
+Description=Perbarui agent HetrixTools NIMS dari GitHub
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $ETC_DIR/hetrixtools_selfupdate.sh
+EOF
+	cat >"$SYSTEMD_DIR/hetrixtools_update.timer" <<EOF
+[Unit]
+Description=Cek pembaruan agent HetrixTools tiap hari
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30m
+Persistent=true
+Unit=hetrixtools_update.service
+
+[Install]
+WantedBy=timers.target
+EOF
+	systemctl daemon-reload
+	systemctl enable hetrixtools_update.timer >/dev/null 2>&1
+	systemctl restart hetrixtools_update.timer
+	if systemctl is-active --quiet hetrixtools_update.timer; then
+		echo "      update otomatis aktif (timer harian)."
+	else
+		echo "      PERINGATAN: timer update gagal aktif; jalankan manual: bash $ETC_DIR/hetrixtools_selfupdate.sh" >&2
+	fi
+else
+	echo "      PERINGATAN: gagal mengunduh selfupdate; update manual belum tersedia." >&2
+fi
+
+echo "[7/7] Selesai."
 echo "  SID      : $SID"
+echo "  Profile  : $PROFILE"
 echo "  Endpoint : $ENDPOINT"
-echo
-systemctl list-timers hetrixtools_agent.timer --no-pager || true
+echo "  Services : ${WANT_SERVICES:-<kosong>}"
+systemctl list-timers hetrixtools_agent.timer hetrixtools_update.timer --no-pager || true
 echo
 echo "  Log      : journalctl -u hetrixtools_agent.service -n 20 --no-pager"
+echo "  Update   : tail -n 20 $ETC_DIR/update.log"
