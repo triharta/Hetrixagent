@@ -8,10 +8,12 @@
 #
 # Pakai:
 #   curl -fsSL https://raw.githubusercontent.com/triharta/Hetrixagent/main/install-nims-proxmox.sh \
-#     | sudo bash -s -- <TOKEN> [SID]
+#     | sudo bash -s -- <KODE> [SID]
 #
-# TOKEN = HETRIX_INGEST_TOKEN di server/.env
-# SID   = nama host di dashboard (default: hostname)
+# KODE = kode instalasi pendek (HETRIX_INSTALL_CODE di server/.env), mis.
+#        "gmdp-proxmox". Token ingest diisi otomatis lewat penukaran kode.
+#        Token penuh atau URL ingest juga masih diterima.
+# SID  = nama host di dashboard (default: hostname)
 #
 # Butuh: ipmitool (untuk BMC) dan smartmontools (untuk drive health).
 # Installer tidak memasangnya; kalau belum ada, panel IPMI/drive health kosong

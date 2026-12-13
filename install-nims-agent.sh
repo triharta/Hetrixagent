@@ -3,13 +3,18 @@
 #
 # Pakai (satu perintah, tanpa menyimpan file):
 #   curl -fsSL https://raw.githubusercontent.com/triharta/Hetrixagent/main/install-nims-agent.sh \
-#     | sudo bash -s -- <TOKEN> [SID] [SERVICES]
+#     | sudo bash -s -- <KODE> [SID] [SERVICES]
+#
+# <KODE> boleh salah satu dari:
+#   - kode instalasi pendek (HETRIX_INSTALL_CODE di server/.env), mis. "gmdp-proxmox".
+#     Skrip menukarnya ke token ingest lewat /api/hetrix/install-code/<KODE>,
+#     jadi token 48 karakter tidak perlu diingat atau ditempel.
+#   - token ingest penuh (HETRIX_INGEST_TOKEN), kompatibel dengan cara lama.
+#   - URL ingest lengkap (http/https), untuk pemakaian lanjutan.
 #
 # Atau dari file lokal:
-#   sudo bash install-nims-agent.sh <TOKEN> [SID] [SERVICES]
+#   sudo bash install-nims-agent.sh <KODE> [SID] [SERVICES]
 #
-# TOKEN    = HETRIX_INGEST_TOKEN di server/.env. Bisa juga lewat env:
-#            sudo HETRIX_INGEST_TOKEN=xxx bash install-nims-agent.sh
 # SID      = nama server di dashboard (default: hostname)
 # SERVICES = daftar service untuk CheckServices, dipisah koma (maks 10),
 #            mis. "ssh,cron,systemd-journald,pm2-root". Kalau dikosongkan,
@@ -21,7 +26,7 @@
 #              vm      = virtual machine, tanpa IPMI, fokus service + resource
 set -euo pipefail
 
-# Argumen pertama boleh token saja, atau URL ingest lengkap (kompatibel lama).
+# Argumen pertama boleh kode instalasi, token, atau URL ingest lengkap.
 ARG1="${1:-${HETRIX_INGEST_TOKEN:-}}"
 SID="${2:-$(hostname -s 2>/dev/null || echo server)}"
 SERVICES="${3:-${SERVICES:-}}"
@@ -76,14 +81,10 @@ normalize_service_names() {
 }
 
 if [ -z "$ARG1" ]; then
-	echo "ERROR: token ingest wajib diisi." >&2
-	echo "Contoh: curl -fsSL <url-installer> | sudo bash -s -- <TOKEN> [SID] [SERVICES]" >&2
+	echo "ERROR: kode instalasi (atau token) wajib diisi." >&2
+	echo "Contoh: curl -fsSL <url-installer> | sudo bash -s -- <KODE> [SID] [SERVICES]" >&2
 	exit 1
 fi
-case "$ARG1" in
-	http://*|https://*) ENDPOINT="$ARG1" ;;
-	*) ENDPOINT="${BASE_URL%/}/api/hetrix/ingest/$ARG1" ;;
-esac
 if [ "$(id -u)" -ne 0 ]; then
 	echo "ERROR: jalankan sebagai root (sudo)." >&2
 	exit 1
@@ -91,6 +92,94 @@ fi
 for bin in wget gzip base64; do
 	command -v "$bin" >/dev/null 2>&1 || { echo "ERROR: '$bin' tidak ada. Pasang dulu." >&2; exit 1; }
 done
+
+# Ambil body HTTP ke file $2 dan set HTTP_STATUS. curl dipakai kalau ada karena
+# lebih mudah dibaca statusnya; wget butuh -S (tanpa -q) agar header tercetak.
+HTTP_STATUS=""
+fetch_body() {
+	local url=$1
+	local out=$2
+	if command -v curl >/dev/null 2>&1; then
+		HTTP_STATUS=$(curl -sS --max-time 20 -o "$out" -w '%{http_code}' "$url" 2>/dev/null || true)
+	else
+		HTTP_STATUS=$(wget -S -O "$out" -T 20 "$url" 2>&1 | sed -n 's/.*HTTP\/[0-9.]* \([0-9]\{3\}\).*/\1/p' | tail -n 1)
+	fi
+	HTTP_STATUS=${HTTP_STATUS:-000}
+}
+
+# Token 48 karakter hex tidak mungkin jadi kode instalasi, jadi lewati penukaran.
+looks_like_token() {
+	case "$1" in
+		*[!0-9a-fA-F]*) return 1 ;;
+	esac
+	[ "${#1}" -ge 32 ]
+}
+
+# Kode instalasi selalu pendek; argumen sepanjang ini lebih mungkin token.
+looks_like_secret() {
+	[ "${#1}" -ge 32 ]
+}
+
+# Tukar kode instalasi pendek jadi token ingest.
+#   - token penuh / URL: langsung dipakai (kompatibel dengan cara lama)
+#   - kode ditolak server (401): berhenti, jangan menebak
+#   - endpoint belum ada / jaringan gagal: anggap argumen token langsung
+resolve_token() {
+	local code=$1
+	local body_file body token
+	if looks_like_token "$code"; then
+		printf '%s' "$code"
+		return 0
+	fi
+	body_file=$(mktemp) || exit 1
+	fetch_body "${BASE_URL%/}/api/hetrix/install-code/$code" "$body_file"
+	body=$(cat "$body_file" 2>/dev/null || true)
+	rm -f "$body_file"
+	case "$HTTP_STATUS" in
+		200)
+			token=$(printf '%s' "$body" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+			if [ -n "$token" ]; then
+				echo "      kode instalasi '$code' ditukar jadi token." >&2
+				printf '%s' "$token"
+				return 0
+			fi
+			echo "ERROR: server menjawab 200 tapi token tidak ada di respons." >&2
+			exit 1
+			;;
+		401)
+			# Token non-hex tidak dikenali looks_like_token, jadi bisa sampai di
+			# sini. Panjang >= 32 karakter diperlakukan sebagai token; uji kirim
+			# di langkah [4/7] yang menentukan valid atau tidak.
+			if looks_like_secret "$code"; then
+				echo "      PERINGATAN: bukan kode instalasi; dicoba sebagai token langsung." >&2
+				printf '%s' "$code"
+				return 0
+			fi
+			echo "ERROR: kode instalasi '$code' ditolak server." >&2
+			echo "       Cek HETRIX_INSTALL_CODE di server/.env, atau pakai token penuh." >&2
+			exit 1
+			;;
+		429)
+			echo "ERROR: terlalu banyak percobaan kode instalasi. Tunggu 15 menit." >&2
+			exit 1
+			;;
+		503)
+			echo "ERROR: server belum menyiapkan kode instalasi (HETRIX_INSTALL_CODE kosong)." >&2
+			echo "       Isi di server/.env, atau pakai token penuh." >&2
+			exit 1
+			;;
+	esac
+	echo "      PERINGATAN: penukaran kode gagal (status $HTTP_STATUS); dicoba sebagai token langsung." >&2
+	printf '%s' "$code"
+}
+
+case "$ARG1" in
+	http://*|https://*) ENDPOINT="$ARG1" ;;
+	*)
+		TOKEN=$(resolve_token "$ARG1")
+		ENDPOINT="${BASE_URL%/}/api/hetrix/ingest/$TOKEN"
+		;;
+esac
 
 echo "[1/7] Unduh agent..."
 mkdir -p "$ETC_DIR"
@@ -279,7 +368,8 @@ fi
 echo "[7/7] Selesai."
 echo "  SID      : $SID"
 echo "  Profile  : $PROFILE"
-echo "  Endpoint : $ENDPOINT"
+# Endpoint memuat token; tampilkan tersamar supaya tidak bocor ke log terminal.
+echo "  Endpoint : $(printf '%s' "$ENDPOINT" | sed 's|\(/ingest/\).*|\1***|')"
 echo "  Services : ${WANT_SERVICES:-<kosong>}"
 systemctl list-timers hetrixtools_agent.timer hetrixtools_update.timer --no-pager || true
 echo

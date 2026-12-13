@@ -7,9 +7,11 @@
 #
 # Pakai:
 #   curl -fsSL https://raw.githubusercontent.com/triharta/Hetrixagent/main/install-nims-vm.sh \
-#     | sudo bash -s -- <TOKEN> [SID] [SERVICES]
+#     | sudo bash -s -- <KODE> [SID] [SERVICES]
 #
-# TOKEN    = HETRIX_INGEST_TOKEN di server/.env
+# KODE     = kode instalasi pendek (HETRIX_INSTALL_CODE di server/.env), mis.
+#            "gmdp-proxmox". Token ingest diisi otomatis lewat penukaran kode.
+#            Token penuh atau URL ingest juga masih diterima.
 # SID      = nama VM di dashboard (default: hostname)
 # SERVICES = service yang dipantau, dipisah koma (maks 10),
 #            mis. "ssh,nginx,mysql,pm2-root"
@@ -44,4 +46,4 @@ echo
 echo "Catatan profil VM:"
 echo "  IPMI/BMC dan drive health dimatikan karena VM tidak punya akses hardware."
 echo "  Isi SERVICES agar service di dalam VM ikut dipantau, contoh:"
-echo "    ... | sudo bash -s -- <TOKEN> <SID> ssh,nginx,mysql"
+echo "    ... | sudo bash -s -- <KODE> <SID> ssh,nginx,mysql"
